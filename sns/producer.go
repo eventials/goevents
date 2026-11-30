@@ -13,8 +13,9 @@ import (
 )
 
 type message struct {
-	action string
-	data   []byte
+	action     string
+	data       []byte
+	attributes map[string]string
 }
 
 type ProducerConfig struct {
@@ -110,11 +111,15 @@ func MustNewProducer(config ProducerConfig) messaging.Producer {
 }
 
 func (p *producer) Publish(action string, data []byte) {
-	p.internalQueue <- message{
-		action: action,
-		data:   data,
-	}
+	p.PublishWithAttributes(action, data, nil)
+}
 
+func (p *producer) PublishWithAttributes(action string, data []byte, attributes map[string]string) {
+	p.internalQueue <- message{
+		action:     action,
+		data:       data,
+		attributes: attributes,
+	}
 }
 
 func (p *producer) isClosed() bool {
@@ -126,12 +131,28 @@ func (p *producer) isClosed() bool {
 
 func (p *producer) drainInternalQueue() {
 	for m := range p.internalQueue {
+		var attributes map[string]*sns.MessageAttributeValue
+		for name, value := range m.attributes {
+			// SNS rejects empty values, and a rejected message is retried forever.
+			if value == "" {
+				continue
+			}
+			if attributes == nil {
+				attributes = make(map[string]*sns.MessageAttributeValue, len(m.attributes))
+			}
+			attributes[name] = &sns.MessageAttributeValue{
+				DataType:    aws.String("String"),
+				StringValue: aws.String(value),
+			}
+		}
+
 		retry := true
 
 		for retry && !p.isClosed() {
 			output, err := p.sns.Publish(&sns.PublishInput{
-				Message:  aws.String(string(m.data)),
-				TopicArn: aws.String(m.action),
+				Message:           aws.String(string(m.data)),
+				MessageAttributes: attributes,
+				TopicArn:          aws.String(m.action),
 			})
 
 			if err != nil {
