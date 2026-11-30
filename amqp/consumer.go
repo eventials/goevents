@@ -170,15 +170,23 @@ func (c *consumer) callAndHandlePanic(msg amqplib.Delivery, h *handler) (err err
 
 	h.manualMode = false
 
+	attributes := make(map[string]string, len(msg.Headers))
+	for name, value := range msg.Headers {
+		if text, ok := value.(string); ok && !strings.HasPrefix(name, "x-") {
+			attributes[name] = text
+		}
+	}
+
 	event := messaging.Event{
-		Id:        msg.MessageId,
-		Action:    h.action,
-		Body:      msg.Body,
-		Timestamp: getXEpochMilli(msg),
-		Ack:       msg.Ack,
-		Nack:      msg.Nack,
-		Reject:    msg.Reject,
-		Manual:    h.manual,
+		Id:         msg.MessageId,
+		Action:     h.action,
+		Body:       msg.Body,
+		Attributes: attributes,
+		Timestamp:  getXEpochMilli(msg),
+		Ack:        msg.Ack,
+		Nack:       msg.Nack,
+		Reject:     msg.Reject,
+		Manual:     h.manual,
 	}
 
 	err = h.fn(event)

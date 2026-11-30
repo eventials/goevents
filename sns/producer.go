@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/sns"
@@ -13,8 +14,9 @@ import (
 )
 
 type message struct {
-	action string
-	data   []byte
+	action     string
+	data       []byte
+	attributes map[string]*sns.MessageAttributeValue
 }
 
 type ProducerConfig struct {
@@ -110,11 +112,30 @@ func MustNewProducer(config ProducerConfig) messaging.Producer {
 }
 
 func (p *producer) Publish(action string, data []byte) {
-	p.internalQueue <- message{
-		action: action,
-		data:   data,
+	p.PublishWithAttributes(action, data, nil)
+}
+
+func (p *producer) PublishWithAttributes(action string, data []byte, attributes map[string]string) {
+	var messageAttributes map[string]*sns.MessageAttributeValue
+	for name, value := range attributes {
+		// SNS rejects empty attribute values.
+		if value == "" {
+			continue
+		}
+		if messageAttributes == nil {
+			messageAttributes = make(map[string]*sns.MessageAttributeValue, len(attributes))
+		}
+		messageAttributes[name] = &sns.MessageAttributeValue{
+			DataType:    aws.String("String"),
+			StringValue: aws.String(value),
+		}
 	}
 
+	p.internalQueue <- message{
+		action:     action,
+		data:       data,
+		attributes: messageAttributes,
+	}
 }
 
 func (p *producer) isClosed() bool {
@@ -130,11 +151,24 @@ func (p *producer) drainInternalQueue() {
 
 		for retry && !p.isClosed() {
 			output, err := p.sns.Publish(&sns.PublishInput{
-				Message:  aws.String(string(m.data)),
-				TopicArn: aws.String(m.action),
+				Message:           aws.String(string(m.data)),
+				MessageAttributes: m.attributes,
+				TopicArn:          aws.String(m.action),
 			})
 
 			if err != nil {
+				// Attributes are metadata: publish without them instead of retrying a rejected request forever.
+				if aerr, ok := err.(awserr.Error); ok && m.attributes != nil &&
+					(aerr.Code() == sns.ErrCodeInvalidParameterException || aerr.Code() == sns.ErrCodeInvalidParameterValueException) {
+					logrus.WithFields(logrus.Fields{
+						"action": m.action,
+						"error":  err,
+					}).Warn("SNS rejected the message attributes, publishing without them.")
+
+					m.attributes = nil
+					continue
+				}
+
 				logrus.WithFields(logrus.Fields{
 					"message": m,
 					"error":   err,

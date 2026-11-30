@@ -6,15 +6,16 @@ import (
 )
 
 type Event struct {
-	Id        string
-	Action    string
-	Timestamp time.Time
-	Body      []byte
-	Ack       func(multiple bool) error
-	Nack      func(multiple, requeue bool) error
-	Reject    func(requeue bool) error
-	Manual    func()
-	ctx       context.Context
+	Id         string
+	Action     string
+	Timestamp  time.Time
+	Body       []byte
+	Attributes map[string]string
+	Ack        func(multiple bool) error
+	Nack       func(multiple, requeue bool) error
+	Reject     func(requeue bool) error
+	Manual     func()
+	ctx        context.Context
 }
 
 // WithContext returns a shallow copy of Event with its context changed to ctx.

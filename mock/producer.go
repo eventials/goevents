@@ -17,6 +17,10 @@ func (p *Producer) Publish(action string, data []byte) {
 	p.Called(action, data)
 }
 
+func (p *Producer) PublishWithAttributes(action string, data []byte, attributes map[string]string) {
+	p.Called(action, data, attributes)
+}
+
 func (p *Producer) Close() {
 	p.Called()
 }

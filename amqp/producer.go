@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,6 +85,10 @@ func NewProducerConfig(c messaging.Connection, exchange string, config ProducerC
 
 // Publish publishes an action.
 func (p *producer) Publish(action string, data []byte) {
+	p.PublishWithAttributes(action, data, nil)
+}
+
+func (p *producer) PublishWithAttributes(action string, data []byte, attributes map[string]string) {
 	// ignore messages published to a closed producer
 	if p.isClosed() {
 		return
@@ -93,14 +98,22 @@ func (p *producer) Publish(action string, data []byte) {
 
 	now := time.Now().UTC()
 
+	headers := amqplib.Table{}
+	for name, value := range attributes {
+		// The x- prefix is reserved for goevents (x-retry-count, x-action-key...) and RabbitMQ headers.
+		if strings.HasPrefix(name, "x-") {
+			continue
+		}
+		headers[name] = value
+	}
+	headers["x-epoch-milli"] = int64(now.UnixNano()/int64(time.Nanosecond)) / int64(time.Millisecond)
+
 	p.publishAmqMessage(action, amqplib.Publishing{
 		MessageId:    messageID,
 		DeliveryMode: amqplib.Persistent,
 		Timestamp:    now,
 		Body:         data,
-		Headers: amqplib.Table{
-			"x-epoch-milli": int64(now.UnixNano()/int64(time.Nanosecond)) / int64(time.Millisecond),
-		},
+		Headers:      headers,
 	})
 }
 

@@ -24,7 +24,10 @@ var (
 )
 
 type snsMessagePayload struct {
-	Message          string    `json:"Message"`
+	Message           string `json:"Message"`
+	MessageAttributes map[string]struct {
+		Value string `json:"Value"`
+	} `json:"MessageAttributes"`
 	MessageID        string    `json:"MessageId"`
 	Signature        string    `json:"Signature"`
 	SignatureVersion string    `json:"SignatureVersion"`
@@ -286,6 +289,11 @@ func (c *consumer) handleMessage(message *sqs.Message) {
 	id := *message.MessageId
 	receiptHandle := *message.ReceiptHandle
 
+	attributes := make(map[string]string, len(sns.MessageAttributes))
+	for name, attribute := range sns.MessageAttributes {
+		attributes[name] = attribute.Value
+	}
+
 	log := logrus.WithFields(logrus.Fields{
 		"action":     sns.TopicArn,
 		"message_id": id,
@@ -342,10 +350,11 @@ func (c *consumer) handleMessage(message *sqs.Message) {
 
 		log.Debug("Message handled successfully.")
 	}(messaging.Event{
-		Id:        id,
-		Action:    handler.action,
-		Body:      []byte(sns.Message),
-		Timestamp: stringToTime(*message.Attributes["SentTimestamp"]),
+		Id:         id,
+		Action:     handler.action,
+		Body:       []byte(sns.Message),
+		Attributes: attributes,
+		Timestamp:  stringToTime(*message.Attributes["SentTimestamp"]),
 	}, handler.fn, receiptHandle)
 }
 
