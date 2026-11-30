@@ -172,7 +172,7 @@ func (c *consumer) callAndHandlePanic(msg amqplib.Delivery, h *handler) (err err
 
 	attributes := make(map[string]string, len(msg.Headers))
 	for name, value := range msg.Headers {
-		if text, ok := value.(string); ok {
+		if text, ok := value.(string); ok && !strings.HasPrefix(name, "x-") {
 			attributes[name] = text
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,6 +100,10 @@ func (p *producer) PublishWithAttributes(action string, data []byte, attributes 
 
 	headers := amqplib.Table{}
 	for name, value := range attributes {
+		// The x- prefix is reserved for goevents (x-retry-count, x-action-key...) and RabbitMQ headers.
+		if strings.HasPrefix(name, "x-") {
+			continue
+		}
 		headers[name] = value
 	}
 	headers["x-epoch-milli"] = int64(now.UnixNano()/int64(time.Nanosecond)) / int64(time.Millisecond)
