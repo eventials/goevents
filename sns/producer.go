@@ -233,7 +233,7 @@ func (p *producer) publishMessage(m message) {
 
 		if err == nil {
 			logrus.WithFields(logrus.Fields{
-				"message_id": output.MessageId,
+				"message_id": aws.StringValue(output.MessageId),
 			}).Debug("Successfully published message.")
 
 			return
