@@ -1,16 +1,29 @@
 package amqp
 
 import (
+	"net"
 	"testing"
 	"time"
 
 	amqplib "github.com/streadway/amqp"
 )
 
+// unreachableURL points to a local port that was just released, so the dial
+// is refused immediately instead of waiting for a connect timeout.
+func unreachableURL(t *testing.T) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return "amqp://guest:guest@" + addr + "/"
+}
+
 // Regression: a failed redial used to store a nil connection, and the next
 // openChannel call (producer setupTopology) panicked with a nil pointer.
 func TestOpenChannelAfterFailedDialReturnsError(t *testing.T) {
-	c := &connection{url: "amqp://guest:guest@127.0.0.1:1/", config: ConnectionConfig{ReconnectInterval: time.Millisecond}}
+	c := &connection{url: unreachableURL(t)}
 
 	if err := c.dial(); err == nil {
 		t.Fatal("expected dial to fail")
@@ -26,22 +39,31 @@ func TestOpenChannelAfterFailedDialReturnsError(t *testing.T) {
 	}
 }
 
-func TestReestablishNotificationDoesNotBlock(t *testing.T) {
+// A failed dial must keep the previous connection (same pointer), not replace it.
+func TestFailedDialPreservesExistingConnection(t *testing.T) {
+	sentinel := &amqplib.Connection{}
+	c := &connection{url: unreachableURL(t), connection: sentinel}
+
+	if err := c.dial(); err == nil {
+		t.Fatal("expected dial to fail")
+	}
+
+	if c.connection != sentinel {
+		t.Fatal("failed dial replaced the existing connection")
+	}
+}
+
+// notifyReestablished is the code used by handleConnectionClose. With every
+// receiver buffer already full it must return instead of blocking.
+func TestNotifyReestablishedDoesNotBlockWhenBufferIsFull(t *testing.T) {
 	c := &connection{}
-	r := c.NotifyReestablish()
+	r1 := c.NotifyReestablish()
+	r2 := c.NotifyReestablish()
 
 	done := make(chan struct{})
 	go func() {
-		c.m.Lock()
-		receivers := append([]chan bool(nil), c.reestablishs...)
-		c.m.Unlock()
-		for i := 0; i < 3; i++ { // more signals than the buffer holds
-			for _, ch := range receivers {
-				select {
-				case ch <- true:
-				default:
-				}
-			}
+		for i := 0; i < 3; i++ { // more signals than the buffer (1) holds
+			c.notifyReestablished()
 		}
 		close(done)
 	}()
@@ -49,7 +71,14 @@ func TestReestablishNotificationDoesNotBlock(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("notification blocked")
+		t.Fatal("notifyReestablished blocked with a full receiver buffer")
 	}
-	<-r
+
+	for _, r := range []<-chan bool{r1, r2} {
+		select {
+		case <-r:
+		default:
+			t.Fatal("receiver did not get the reestablish signal")
+		}
+	}
 }

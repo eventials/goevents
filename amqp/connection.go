@@ -152,18 +152,7 @@ func (c *connection) handleConnectionClose() {
 					"attempt":  i,
 				}).Info("Connection reestablished.")
 
-				c.m.Lock()
-				receivers := append([]chan bool(nil), c.reestablishs...)
-				c.m.Unlock()
-
-				// Non-blocking: receivers are buffered (1). If one already has a
-				// pending signal, blocking here would stall reconnection forever.
-				for _, r := range receivers {
-					select {
-					case r <- true:
-					default:
-					}
-				}
+				c.notifyReestablished()
 
 				break
 			} else {
@@ -176,6 +165,22 @@ func (c *connection) handleConnectionClose() {
 
 				time.Sleep(c.config.ReconnectInterval)
 			}
+		}
+	}
+}
+
+// notifyReestablished signals every NotifyReestablish receiver without blocking.
+// Receivers are buffered (1): if one already has a pending signal, a blocking
+// send would stall the reconnection goroutine forever.
+func (c *connection) notifyReestablished() {
+	c.m.Lock()
+	receivers := append([]chan bool(nil), c.reestablishs...)
+	c.m.Unlock()
+
+	for _, r := range receivers {
+		select {
+		case r <- true:
+		default:
 		}
 	}
 }
