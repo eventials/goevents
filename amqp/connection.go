@@ -89,6 +89,12 @@ func (c *connection) openChannel() (*amqplib.Channel, error) {
 	c.m.Lock()
 	defer c.m.Unlock()
 
+	// During a reconnection the connection may be closed (or, before this fix, nil).
+	// Return an error so callers retry with backoff instead of panicking.
+	if c.connection == nil || c.connection.IsClosed() {
+		return nil, amqplib.ErrClosed
+	}
+
 	return c.connection.Channel()
 }
 
@@ -115,11 +121,17 @@ func (c *connection) IsConnected() bool {
 func (c *connection) dial() error {
 	conn, err := amqplib.Dial(c.url)
 
+	// Keep the previous (closed) connection on failure: storing a nil
+	// connection made openChannel panic with a nil pointer dereference.
+	if err != nil {
+		return err
+	}
+
 	c.m.Lock()
 	c.connection = conn
 	c.m.Unlock()
 
-	return err
+	return nil
 }
 
 func (c *connection) handleConnectionClose() {
@@ -140,9 +152,7 @@ func (c *connection) handleConnectionClose() {
 					"attempt":  i,
 				}).Info("Connection reestablished.")
 
-				for _, c := range c.reestablishs {
-					c <- true
-				}
+				c.notifyReestablished()
 
 				break
 			} else {
@@ -155,6 +165,22 @@ func (c *connection) handleConnectionClose() {
 
 				time.Sleep(c.config.ReconnectInterval)
 			}
+		}
+	}
+}
+
+// notifyReestablished signals every NotifyReestablish receiver without blocking.
+// Receivers are buffered (1): if one already has a pending signal, a blocking
+// send would stall the reconnection goroutine forever.
+func (c *connection) notifyReestablished() {
+	c.m.Lock()
+	receivers := append([]chan bool(nil), c.reestablishs...)
+	c.m.Unlock()
+
+	for _, r := range receivers {
+		select {
+		case r <- true:
+		default:
 		}
 	}
 }
