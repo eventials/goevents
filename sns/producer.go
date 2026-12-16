@@ -13,6 +13,29 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const (
+	topicQueueSize = 1024
+
+	// A few attempts ride out IAM propagation; after that a denied or missing topic
+	// would only retry forever.
+	maxPermanentErrorAttempts = 3
+)
+
+var permanentErrorCodes = map[string]bool{
+	sns.ErrCodeAuthorizationErrorException:          true,
+	sns.ErrCodeNotFoundException:                    true,
+	sns.ErrCodeInvalidParameterException:            true,
+	sns.ErrCodeInvalidParameterValueException:       true,
+	sns.ErrCodeInvalidSecurityException:             true,
+	sns.ErrCodeKMSAccessDeniedException:             true,
+	sns.ErrCodeKMSDisabledException:                 true,
+	sns.ErrCodeKMSInvalidStateException:             true,
+	sns.ErrCodeKMSNotFoundException:                 true,
+	sns.ErrCodeKMSOptInRequired:                     true,
+	sns.ErrCodeEndpointDisabledException:            true,
+	sns.ErrCodePlatformApplicationDisabledException: true,
+}
+
 type message struct {
 	action     string
 	data       []byte
@@ -44,27 +67,28 @@ func (p *ProducerConfig) isValid() error {
 	return nil
 }
 
+// Each topic has its own queue and worker, so a topic that keeps failing only
+// holds back its own messages.
 type producer struct {
-	config        ProducerConfig
-	m             sync.Mutex
-	sns           *sns.SNS
-	internalQueue chan message
-	closes        []chan bool
-	closed        bool
-	closeOnce     sync.Once
+	config     ProducerConfig
+	m          sync.Mutex
+	sns        *sns.SNS
+	queues     map[string]chan message
+	done       chan struct{}
+	publishers sync.WaitGroup
+	workers    sync.WaitGroup
+	closes     []chan bool
+	closed     bool
+	closeOnce  sync.Once
 }
 
 func newProducerFromSession(config ProducerConfig, sess *session.Session) messaging.Producer {
-	p := &producer{
-		sns:           sns.New(sess),
-		internalQueue: make(chan message),
-		config:        config,
-		closed:        false,
+	return &producer{
+		sns:    sns.New(sess),
+		queues: make(map[string]chan message),
+		done:   make(chan struct{}),
+		config: config,
 	}
-
-	go p.drainInternalQueue()
-
-	return p
 }
 
 func NewProducer(config ProducerConfig) (messaging.Producer, error) {
@@ -131,11 +155,53 @@ func (p *producer) PublishWithAttributes(action string, data []byte, attributes 
 		}
 	}
 
-	p.internalQueue <- message{
+	m := message{
 		action:     action,
 		data:       data,
 		attributes: messageAttributes,
 	}
+
+	queue, ok := p.acquireQueue(action)
+	if !ok {
+		logrus.WithField("action", action).Error("Producer is closed, dropping message.")
+		return
+	}
+	defer p.publishers.Done()
+
+	select {
+	case queue <- m:
+		return
+	default:
+	}
+
+	select {
+	case queue <- m:
+	case <-p.done:
+		logrus.WithField("action", action).Error("Producer closed while the message waited for a full queue, dropping message.")
+	}
+}
+
+// acquireQueue registers the caller in publishers, which Close waits on before
+// closing the queues, so a queue is never written after it is closed.
+func (p *producer) acquireQueue(action string) (chan message, bool) {
+	p.m.Lock()
+	defer p.m.Unlock()
+
+	if p.closed {
+		return nil, false
+	}
+
+	queue, ok := p.queues[action]
+	if !ok {
+		queue = make(chan message, topicQueueSize)
+		p.queues[action] = queue
+		p.workers.Add(1)
+		go p.drainQueue(queue)
+	}
+
+	p.publishers.Add(1)
+
+	return queue, true
 }
 
 func (p *producer) isClosed() bool {
@@ -145,51 +211,81 @@ func (p *producer) isClosed() bool {
 	return p.closed
 }
 
-func (p *producer) drainInternalQueue() {
-	for m := range p.internalQueue {
-		retry := true
+func (p *producer) drainQueue(queue chan message) {
+	defer p.workers.Done()
 
-		for retry && !p.isClosed() {
-			output, err := p.sns.Publish(&sns.PublishInput{
-				Message:           aws.String(string(m.data)),
-				MessageAttributes: m.attributes,
-				TopicArn:          aws.String(m.action),
-			})
+	for m := range queue {
+		p.publishMessage(m)
+	}
+}
 
-			if err != nil {
-				// Attributes are metadata: publish without them instead of retrying a rejected request forever.
-				if aerr, ok := err.(awserr.Error); ok && m.attributes != nil &&
-					(aerr.Code() == sns.ErrCodeInvalidParameterException || aerr.Code() == sns.ErrCodeInvalidParameterValueException) {
-					logrus.WithFields(logrus.Fields{
-						"action": m.action,
-						"error":  err,
-					}).Warn("SNS rejected the message attributes, publishing without them.")
+// publishMessage retries transient errors until the producer is closed. After
+// Close, each queued message still gets one attempt.
+func (p *producer) publishMessage(m message) {
+	permanentFailures := 0
 
-					m.attributes = nil
-					continue
-				}
+	for {
+		output, err := p.sns.Publish(&sns.PublishInput{
+			Message:           aws.String(string(m.data)),
+			MessageAttributes: m.attributes,
+			TopicArn:          aws.String(m.action),
+		})
 
+		if err == nil {
+			logrus.WithFields(logrus.Fields{
+				"message_id": output.MessageId,
+			}).Debug("Successfully published message.")
+
+			return
+		}
+
+		aerr, isAWSError := err.(awserr.Error)
+
+		// Attributes are metadata: publish without them instead of retrying a rejected request forever.
+		if isAWSError && m.attributes != nil &&
+			(aerr.Code() == sns.ErrCodeInvalidParameterException || aerr.Code() == sns.ErrCodeInvalidParameterValueException) {
+			logrus.WithFields(logrus.Fields{
+				"action": m.action,
+				"error":  err,
+			}).Warn("SNS rejected the message attributes, publishing without them.")
+
+			m.attributes = nil
+			continue
+		}
+
+		logrus.WithFields(logrus.Fields{
+			"action": m.action,
+			"error":  err,
+		}).Error("Failed to publish message.")
+
+		if isAWSError && permanentErrorCodes[aerr.Code()] {
+			permanentFailures++
+
+			if permanentFailures >= maxPermanentErrorAttempts {
 				logrus.WithFields(logrus.Fields{
-					"message": m,
-					"error":   err,
-				}).Error("Failed to publish message.")
+					"action":   m.action,
+					"error":    err,
+					"attempts": permanentFailures,
+				}).Error("Dropping message after a permanent publish error.")
 
-				time.Sleep(p.config.PublishInterval)
-			} else {
-				logrus.WithFields(logrus.Fields{
-					"message_id": output.MessageId,
-				}).Debug("Successfully published message.")
-
-				retry = false
+				return
 			}
 		}
-	}
 
-	p.m.Lock()
-	for _, c := range p.closes {
-		c <- true
+		if p.isClosed() {
+			logrus.WithFields(logrus.Fields{
+				"action": m.action,
+				"error":  err,
+			}).Error("Producer is closed, dropping message that failed to publish.")
+
+			return
+		}
+
+		select {
+		case <-time.After(p.config.PublishInterval):
+		case <-p.done:
+		}
 	}
-	p.m.Unlock()
 }
 
 func (p *producer) NotifyClose() <-chan bool {
@@ -204,11 +300,29 @@ func (p *producer) NotifyClose() <-chan bool {
 
 func (p *producer) doClose() {
 	p.m.Lock()
-	defer p.m.Unlock()
-
 	p.closed = true
+	close(p.done)
+	p.m.Unlock()
 
-	close(p.internalQueue)
+	go p.flushAndNotify()
+}
+
+func (p *producer) flushAndNotify() {
+	p.publishers.Wait()
+
+	p.m.Lock()
+	for _, queue := range p.queues {
+		close(queue)
+	}
+	p.m.Unlock()
+
+	p.workers.Wait()
+
+	p.m.Lock()
+	for _, c := range p.closes {
+		c <- true
+	}
+	p.m.Unlock()
 }
 
 func (p *producer) Close() {
